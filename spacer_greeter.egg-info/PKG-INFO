@@ -1,0 +1,5 @@
+Metadata-Version: 2.1
+Name: spacer-greeter
+Version: 1.0.0
+Summary: Spacer - a LightDM greeter written in pure Xlib
+Requires-Python: >=3.8

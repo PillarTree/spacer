@@ -1,0 +1,2 @@
+[console_scripts]
+spacer-greeter = spacer.main:main

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Spacer
+Comment=Spacer - a LightDM greeter written in pure Xlib
+Exec=spacer-greeter
+Icon=system-users
+Hidden=false
+NoDisplay=true
+X-LightDM-Greeter=true
+X-LightDM-Greeter-Title=Spacer
+Keywords=login;greeter;lightdm;
+Categories=System;Settings;Security;

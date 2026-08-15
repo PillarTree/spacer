@@ -1,0 +1,7 @@
+spacer-greeter (1.0.0-1) unstable; urgency=low
+
+  * First release using the Cadet packaging system.
+  * Ship the 'spacer' Python package in dist-packages plus a
+    /usr/bin/spacer-greeter launcher and the lightdm greeter files.
+
+ -- Spacer Developers <spacer@users.noreply.github.com>  Sat, 15 Aug 2026 17:00:00 +0000
