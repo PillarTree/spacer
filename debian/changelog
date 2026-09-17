@@ -1,3 +1,38 @@
+spacer-greeter (1.0.4-1) unstable; urgency=low
+
+  * Add the retro theme (phosphor green palette).  Select it with
+    theme=retro in the [ui] config section; colors then fall back to the
+    green-terminal palette unless overridden in [colors], and the Music
+    button plays the bundled retro.ogg instead of theme.ogg.
+
+ -- Spacer Developers <spacer@users.noreply.github.com>  Wed, 16 Sep 2026 18:00:00 +0000
+
+spacer-greeter (1.0.3-1) unstable; urgency=low
+
+  * Add looping background music.  The bundled theme.ogg track plays through
+    the first available Ogg-capable player and can be muted with the on-screen
+    Music button.  Controlled by the new [sound] config section (music,
+    music_file, music_volume, music_command).
+
+ -- Spacer Developers <spacer@users.noreply.github.com>  Wed, 16 Sep 2026 16:00:00 +0000
+
+spacer-greeter (1.0.2-1) unstable; urgency=low
+
+  * Stop repainting the whole screen on timer ticks.  The blinking cursor,
+    the autologin countdown and the clock now repaint only their small
+    region instead of redrawing the full window, which removes the constant
+    visible refresh (every 0.5-1s at a password/prompt screen) and cuts
+    unnecessary redraw work.
+
+ -- Spacer Developers <spacer@users.noreply.github.com>  Wed, 16 Sep 2026 12:00:00 +0000
+
+spacer-greeter (1.0.1-1) unstable; urgency=low
+
+  * Fix session (window manager) selection: clicking a session chip now
+    actually selects it instead of only focusing the row.
+
+ -- Spacer Developers <spacer@users.noreply.github.com>  Sat, 15 Aug 2026 18:30:00 +0000
+
 spacer-greeter (1.0.0-1) unstable; urgency=low
 
   * First release using the Cadet packaging system.

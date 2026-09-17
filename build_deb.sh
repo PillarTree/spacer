@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VER="1.0.0"
+VER="1.0.4"
 REL="1"
 PKG="spacer-greeter_${VER}-${REL}_all"
 STAGE="debian/${PKG}"
@@ -40,7 +40,7 @@ printf '%s\n' "/etc/lightdm/lightdm.conf.d/50-spacer.conf" \
 
 # --- man page ------------------------------------------------------------
 cat > "$STAGE/usr/share/man/man1/spacer-greeter.1" <<'EOF'
-.TH SPACER-GREETER 1 "August 2026" "spacer-greeter 1.0.0" "User Commands"
+.TH SPACER-GREETER 1 "September 2026" "spacer-greeter 1.0.4" "User Commands"
 .SH NAME
 spacer-greeter \- LightDM greeter written in pure Xlib
 .SH SYNOPSIS

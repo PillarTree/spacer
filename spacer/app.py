@@ -1,4 +1,5 @@
 import datetime
+import os
 import random
 import select
 import shlex
@@ -9,7 +10,7 @@ import time
 
 from Xlib import X, XK
 
-from . import accounts, protocol
+from . import accounts, protocol, sound
 from .client import LightDMClient
 from .ui import draw
 from .ui.widgets import Button, Chip, Input
@@ -86,6 +87,8 @@ class GreeterApp:
         self.power_buttons = {}
         for key in ("suspend", "restart", "poweroff"):
             self.power_buttons[key] = Button(POWER_BUTTON_LABELS[key])
+        self.music = None
+        self.music_button = Button("Music On")
         self.responses = []
         self.responses_needed = 0
         self.prompt_text = ""
@@ -100,10 +103,33 @@ class GreeterApp:
         self.rects = {}
         self.stars = []
         self._dirty = True
+        self._dirty_clock = False
+        self._dirty_input = False
+        self._dirty_banner = False
+        self._background = None
         self._clock_deadline = None
         self._blink_deadline = None
         self._autologin_deadline = None
         self._make_stars()
+        self._setup_music()
+
+    def _setup_music(self):
+        """Create the background music player from the [sound] config."""
+        cfg = self.config
+        if not cfg.get_bool("sound", "music", True):
+            return
+        name = sound.music_name(cfg)
+        path = sound.theme_path(name)
+        if path is None:
+            return
+        try:
+            volume = float(cfg.get("sound", "music_volume", "0.5"))
+        except (TypeError, ValueError):
+            volume = sound.DEFAULT_VOLUME
+        command = cfg.get("sound", "music_command", "") or None
+        player = sound.MusicPlayer(path=path, volume=volume, loop=True,
+                                   command=command)
+        self.music = player if player.available() else None
 
     def c(self, name):
         return self.screen.color(self.config.get_color("colors", name))
@@ -150,7 +176,13 @@ class GreeterApp:
         else:
             self.on_connected()
         self._reschedule_clock()
-        return self.run()
+        if self.music is not None:
+            self.music.start()
+        try:
+            return self.run()
+        finally:
+            if self.music is not None:
+                self.music.stop()
 
     def _on_signal(self, signum, frame):
         self.running = False
@@ -183,9 +215,9 @@ class GreeterApp:
                 if not alive:
                     self.running = False
             self._process_timers(time.monotonic())
-            if self._dirty:
-                self.draw_all()
-                self._dirty = False
+            if self.music is not None:
+                self.music.poll()
+            self._flush_dirty()
         self.screen.close()
         return self.exit_code
 
@@ -202,15 +234,41 @@ class GreeterApp:
         if self._clock_deadline is not None and now >= self._clock_deadline:
             self._clock_deadline = None
             self._reschedule_clock()
-            self._dirty = True
+            self._dirty_clock = True
         if self._blink_deadline is not None and now >= self._blink_deadline:
             self._blink_deadline = None
             self.blink_on = not self.blink_on
             self._arm_blink()
-            self._dirty = True
+            self._dirty_input = True
         if self._autologin_deadline is not None and now >= self._autologin_deadline:
             self._autologin_deadline = None
             self._autologin_tick()
+
+    def _flush_dirty(self):
+        """Repaint the minimal area for timer-driven changes.
+
+        A full :meth:`draw_all` is a screen-sized repaint; the clock, the
+        blinking cursor and the autologin countdown only change a small
+        region, so they get dedicated partial repaints instead.
+        """
+        if self._dirty:
+            self.draw_all()
+            return
+        changed = False
+        if self._dirty_banner:
+            self._dirty_banner = False
+            self._redraw_banner()
+            changed = True
+        if self._dirty_clock:
+            self._dirty_clock = False
+            self._redraw_clock()
+            changed = True
+        if self._dirty_input:
+            self._dirty_input = False
+            self._redraw_input()
+            changed = True
+        if changed:
+            self.screen.sync()
 
     def _reschedule_clock(self):
         now = time.time()
@@ -424,9 +482,10 @@ class GreeterApp:
                     self.set_message(str(exc), "error")
                 self._reset_auth()
                 self.state = STATE_AUTH
+            self._dirty = True
         else:
             self._arm_autologin()
-        self._dirty = True
+            self._dirty_banner = True
 
     def cancel_autologin(self):
         if self.autologin_seconds is not None:
@@ -620,16 +679,26 @@ class GreeterApp:
                 self._dirty = True
         elif target == "sessions":
             self.focus = "sessions"
+            for chip_index, chip_rect in self.rects.get("chips", []):
+                if chip_index < len(self.sessions) and self.point_in(chip_rect, x, y):
+                    self.selected_session = self.sessions[chip_index]["key"]
+                    break
             self._dirty = True
         elif target == "login":
             if self.state == STATE_PROMPT:
                 self.submit_response()
             elif self.state == STATE_SELECT and self.manual_mode and self.username_input.text:
                 self.start_auth(self.username_input.text)
+        elif target == "music":
+            self.music.toggle()
+            self._dirty = True
         elif target in self.power_buttons:
             self.power_action(target)
 
     def hit_test(self, x, y):
+        if (self.music is not None and self.music_button.rect
+                and self.point_in(self.music_button.rect, x, y)):
+            return "music"
         for key, button in self.power_buttons.items():
             if self.point_in(button.rect, x, y):
                 return key
@@ -728,6 +797,8 @@ class GreeterApp:
                 x -= 88
                 self.power_buttons[key].rect = (x, power_y, 88, power_h)
                 x -= 10
+        if self.music is not None:
+            self.music_button.rect = (24, H - 92, 108, 32)
         rects["brand_y"] = H - 18
         rects["brand_x"] = 24
         rects["banner_y"] = int(H * 0.44)
@@ -758,16 +829,44 @@ class GreeterApp:
             x += chip_widths[i] + 10
         return chips
 
+    def _paint_background(self):
+        """Cache the gradient plus stars in a pixmap and paint it once."""
+        screen = self.screen
+        if self._background is None:
+            pixmap = screen.gradient_pixmap(
+                self.c("background_top"), self.c("background_bottom"))
+            if self.stars:
+                gc = pixmap.create_gc(foreground=self.c("stars"))
+                for x, y, size in self.stars:
+                    pixmap.fill_rectangle(gc, x, y, size, size)
+            self._background = pixmap
+        gc = screen.gc(fg=screen.white)
+        screen.window.copy_area(gc, self._background, 0, 0,
+                                screen.width, screen.height, 0, 0)
+
+    def _copy_background(self, x, y, w, h):
+        """Restore a rectangular region from the cached background."""
+        if self._background is None:
+            self._paint_background()
+        if w <= 0 or h <= 0:
+            return
+        gc = self.screen.gc(fg=self.screen.white)
+        self.screen.window.copy_area(
+            gc, self._background, int(x), int(y), int(w), int(h),
+            int(x), int(y))
+
+    def _clear_dirty(self):
+        self._dirty = False
+        self._dirty_clock = False
+        self._dirty_input = False
+        self._dirty_banner = False
+
     def draw_all(self):
         screen = self.screen
-        draw.gradient(screen, 0, 0, screen.width, screen.height,
-                      self.c("background_top"), self.c("background_bottom"))
-        if self.stars:
-            star_pixel = self.c("stars")
-            for x, y, size in self.stars:
-                draw.fill(screen, x, y, size, size, star_pixel)
+        self._paint_background()
         if self.state == STATE_BLANK:
             draw.fill(screen, 0, 0, screen.width, screen.height, self.screen.black)
+            self._clear_dirty()
             screen.sync()
             return
         self.layout()
@@ -798,8 +897,73 @@ class GreeterApp:
         self.draw_chips(rects, regular)
         self.draw_message(rects, regular)
         self.draw_power(regular)
+        self.draw_music()
         self.draw_banner(clock_font, regular)
+        self._clear_dirty()
         screen.sync()
+
+    def _redraw_clock(self):
+        rects = self.rects
+        clock_y = rects.get("clock_y")
+        date_y = rects.get("date_y")
+        if clock_y is None and date_y is None:
+            return
+        clock_font = self.screen.font("clock")
+        regular = self.screen.font("regular")
+        top = (clock_y if clock_y is not None else date_y) - \
+            (clock_font.ascent if clock_font else 20) - 2
+        bottom = (date_y if date_y is not None else clock_y) + \
+            (regular.descent if regular else 4) + 2
+        self._copy_background(0, top, self.screen.width, bottom - top)
+        now = datetime.datetime.now()
+        if clock_y is not None and clock_font:
+            draw.text_centered(
+                self.screen, clock_font, self.c("text_bright"),
+                self.screen.width // 2, clock_y,
+                now.strftime(self.config.get("clock", "time_format", "%H:%M")))
+        if date_y is not None and regular:
+            draw.text_centered(
+                self.screen, regular, self.c("text"),
+                self.screen.width // 2, date_y,
+                now.strftime(self.config.get("clock", "date_format",
+                                             "%A, %d %B %Y")))
+
+    def _redraw_input(self):
+        key = self.focus
+        if key not in ("username", "password"):
+            return
+        rect = self.rects.get(key)
+        widget = self.input_focus()
+        if rect is None or widget is None:
+            return
+        self._copy_background(*rect)
+        if key == "password" and self.state == STATE_AUTH:
+            x, y, w, h = rect
+            draw.fill(self.screen, x, y, w, h, self.c("surface"))
+            draw.outline(self.screen, x, y, w, h, self.c("border"))
+            font = self.screen.font("regular")
+            if font:
+                draw.text_vcenter(self.screen, font, self.c("text_dim"),
+                                  x + 12, y, h, "Authenticating…")
+            return
+        widget.rect = rect
+        widget.draw(self.screen, focused=True, blink_on=self.blink_on,
+                    accent_pixel=self.c("accent"))
+
+    def _redraw_banner(self):
+        if self.autologin_seconds is None:
+            self._dirty = True
+            return
+        rects = self.rects
+        y = rects.get("banner_y", int(self.screen.height * 0.44))
+        clock_font = self.screen.font("clock")
+        regular = self.screen.font("regular")
+        top = y - (clock_font.ascent if clock_font else 20) - 2
+        bottom = y + (clock_font.height if clock_font else 24) + 14
+        if regular:
+            bottom += regular.ascent + regular.descent
+        self._copy_background(0, top, self.screen.width, bottom - top)
+        self.draw_banner(clock_font, regular)
 
     def draw_entries(self, rects, font):
         if self.manual_mode or not self.entries:
@@ -884,6 +1048,12 @@ class GreeterApp:
         for key, button in self.power_buttons.items():
             button.draw(self.screen, hovered=self.hover == key,
                         focused=self.focus == key, primary=False)
+
+    def draw_music(self):
+        if self.music is None:
+            return
+        self.music_button.label = "Music On" if self.music.enabled else "Music Off"
+        self.music_button.draw(self.screen, hovered=self.hover == "music")
 
     def draw_banner(self, clock_font, regular):
         if self.autologin_seconds is None:

@@ -3,6 +3,7 @@ import os
 
 DEFAULTS = {
     "ui": {
+        "theme": "dark",
         "show_clock": "true",
         "show_date": "true",
         "brand": "Spacer",
@@ -62,6 +63,12 @@ DEFAULTS = {
         "reboot_command": "systemctl reboot",
         "suspend_command": "systemctl suspend",
     },
+    "sound": {
+        "music": "true",
+        "music_file": "theme.ogg",
+        "music_volume": "0.5",
+        "music_command": "",
+    },
 }
 
 CONFIG_PATHS = [
@@ -69,6 +76,25 @@ CONFIG_PATHS = [
     "/etc/spacer/spacer.conf",
     os.path.expanduser("~/.config/spacer.conf"),
 ]
+
+RETRO_COLORS = {
+    "background_top": "#04100a",
+    "background_bottom": "#0a1a10",
+    "accent": "#00e255",
+    "accent_dim": "#0f9d44",
+    "text": "#35ff6a",
+    "text_dim": "#1f8f45",
+    "text_bright": "#7cffa0",
+    "surface": "#0d1f13",
+    "surface_hover": "#12301c",
+    "surface_active": "#123a22",
+    "border": "#1d2b1d",
+    "border_focus": "#00e255",
+    "error": "#ff5f57",
+    "warning": "#ffd166",
+    "info": "#35ff6a",
+    "stars": "#1a4a2c",
+}
 
 
 class SpacerConfig:
@@ -80,6 +106,21 @@ class SpacerConfig:
                 self._parser.read(path)
             except (configparser.Error, OSError):
                 continue
+        self._apply_theme()
+
+    def _apply_theme(self):
+        if self.get("ui", "theme", "dark").strip().lower() != "retro":
+            return
+        for key, retro_val in RETRO_COLORS.items():
+            if self.is_default("colors", key):
+                self._parser.set("colors", key, retro_val)
+
+    def is_default(self, section, key):
+        if key not in DEFAULTS.get(section, {}):
+            return False
+        if not self._parser.has_option(section, key):
+            return True
+        return self._parser.get(section, key) == DEFAULTS[section][key]
 
     def get(self, section, key, default=None):
         if self._parser.has_option(section, key):

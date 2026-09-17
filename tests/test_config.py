@@ -47,6 +47,41 @@ class ConfigTests(unittest.TestCase):
         fonts = config.get_fonts("regular")
         self.assertTrue(all(font == font.strip() for font in fonts))
 
+    def test_retro_theme(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("[ui]\ntheme = retro\n")
+            path = fh.name
+        try:
+            config = SpacerConfig([path])
+            self.assertEqual(config.get("ui", "theme"), "retro")
+            self.assertEqual(config.get_color("colors", "accent"), "#00e255")
+            self.assertEqual(config.get_color("colors", "text"), "#35ff6a")
+            self.assertEqual(config.get_color("colors", "background_top"), "#04100a")
+        finally:
+            os.unlink(path)
+
+    def test_retro_user_override_wins(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("[ui]\ntheme = retro\n\n[colors]\naccent = #ff0000\n")
+            path = fh.name
+        try:
+            config = SpacerConfig([path])
+            self.assertEqual(config.get_color("colors", "accent"), "#ff0000")
+            self.assertEqual(config.get_color("colors", "text"), "#35ff6a")
+        finally:
+            os.unlink(path)
+
+    def test_retro_music_default(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+            fh.write("[ui]\ntheme = retro\n")
+            path = fh.name
+        try:
+            config = SpacerConfig([path])
+            self.assertTrue(config.is_default("sound", "music_file"))
+            self.assertEqual(config.get("ui", "theme"), "retro")
+        finally:
+            os.unlink(path)
+
 
 if __name__ == "__main__":
     unittest.main()
