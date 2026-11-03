@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-VER="1.0.4"
+VER="2.0.0"
 REL="1"
 PKG="spacer-greeter_${VER}-${REL}_all"
 STAGE="debian/${PKG}"
@@ -105,11 +105,11 @@ Priority: optional
 Architecture: all
 Maintainer: Spacer Developers <spacer@users.noreply.github.com>
 Installed-Size: ${INSTALLED}
-Depends: python3 (>= 3.8), python3-xlib (>= 0.33), lightdm
+Depends: python3 (>= 3.8), python3-customtkinter (>= 5.2.0), lightdm
 Recommends: xfonts-base
-Description: Spacer - a LightDM greeter written in pure Xlib
- Spacer is a LightDM greeter written entirely in Python on top of
- python-xlib. It provides a modern login screen with user selection and
+Description: Spacer - a LightDM greeter written with customtkinter
+ Spacer is a LightDM greeter written in Python on top of customtkinter.
+ It provides a modern login screen with user selection and
  a clean, keyboard-friendly interface.
  .
  The greeter registers itself as an X greeter through

@@ -1,20 +1,27 @@
+"""Spacer — a LightDM greeter written with customtkinter.
+
+A login screen for LightDM with user selection, password entry,
+session switching, power actions, and automatic login countdown.
+The UI is built with customtkinter instead of raw X11 drawing.
+"""
+
+from __future__ import annotations
+
 import datetime
 import os
-import random
 import select
 import shlex
 import signal
 import subprocess
 import sys
 import time
+from typing import Optional
 
-from Xlib import X, XK
+import customtkinter as ctk
 
 from . import accounts, protocol, sound
 from .client import LightDMClient
-from .ui import draw
-from .ui.widgets import Button, Chip, Input
-from .ui.xscreen import XScreen, keysym_to_string
+from .config import SpacerConfig
 
 STATE_CONNECTING = "connecting"
 STATE_SELECT = "select"
@@ -37,84 +44,107 @@ POWER_ACTION_LABELS = {
     "restart": "Restarting…",
     "poweroff": "Powering off…",
 }
-MESSAGE_COLORS = {"error": "error", "warning": "warning", "info": "info"}
+MESSAGE_COLORS = {
+    "error": "#ff6b6b",
+    "warning": "#ffd166",
+    "info": "#57c7ff",
+}
 
 
 class GreeterClient(LightDMClient):
-    def __init__(self, app):
+    """LightDM client that forwards events to the GreeterApp."""
+
+    def __init__(self, app: "GreeterApp"):
         self.app = app
         super().__init__()
 
-    def on_connected(self):
+    def on_connected(self) -> None:
         self.app.on_connected()
 
-    def on_prompt(self, username, messages):
+    def on_prompt(self, username: str, messages: list) -> None:
         self.app.on_prompt(username, messages)
 
-    def on_end_authentication(self, username, result):
+    def on_end_authentication(self, username: str, result: int) -> None:
         self.app.on_end_authentication(username, result)
 
-    def on_session_result(self, result):
+    def on_session_result(self, result: int) -> None:
         self.app.on_session_result(result)
 
-    def on_shared_dir_result(self, directory):
+    def on_shared_dir_result(self, directory: str) -> None:
         pass
 
-    def on_idle(self):
+    def on_idle(self) -> None:
         self.app.on_idle()
 
-    def on_reset(self):
+    def on_reset(self) -> None:
         self.app.on_reset()
 
 
 class GreeterApp:
-    def __init__(self, screen, config):
-        self.screen = screen
+    """The Spacer greeter application with a customtkinter UI."""
+
+    def __init__(self, config: SpacerConfig):
         self.config = config
-        self.client = None
+        self.client: Optional[GreeterClient] = None
         self.running = True
         self.exit_code = 0
         self.state = STATE_CONNECTING
         self.users = accounts.list_users()
         self.sessions = accounts.list_sessions()
-        self.entries = []
+        self.entries: list[dict] = []
         self.entry_index = 0
         self.scroll = 0
         self.manual_mode = False
-        self.username_input = Input()
-        self.password_input = Input(secret=True)
-        self.login_button = Button("Log In")
-        self.power_buttons = {}
-        for key in ("suspend", "restart", "poweroff"):
-            self.power_buttons[key] = Button(POWER_BUTTON_LABELS[key])
-        self.music = None
-        self.music_button = Button("Music On")
-        self.responses = []
+        self.responses: list[str] = []
         self.responses_needed = 0
         self.prompt_text = ""
-        self.message = None
-        self.selected_session = None
-        self.autologin_seconds = None
-        self.autologin_user = None
-        self.hover = None
-        self.hover_user_index = None
-        self.focus = None
+        self.message: Optional[tuple[str, str]] = None
+        self.selected_session: Optional[str] = None
+        self.autologin_seconds: Optional[int] = None
+        self.autologin_user: Optional[str] = None
+        self.focus: Optional[str] = None
         self.blink_on = True
-        self.rects = {}
-        self.stars = []
-        self._dirty = True
-        self._dirty_clock = False
-        self._dirty_input = False
-        self._dirty_banner = False
-        self._background = None
-        self._clock_deadline = None
-        self._blink_deadline = None
-        self._autologin_deadline = None
-        self._make_stars()
+
+        # CTk UI widgets
+        self.root: Optional[ctk.CTk] = None
+        self._container: Optional[ctk.CTkFrame] = None
+        self._users_frame: Optional[ctk.CTkScrollableFrame] = None
+        self._auth_frame: Optional[ctk.CTkFrame] = None
+        self._chips_frame: Optional[ctk.CTkFrame] = None
+        self._power_frame: Optional[ctk.CTkFrame] = None
+        self._clock_date_frame: Optional[ctk.CTkFrame] = None
+
+        self._brand_label: Optional[ctk.CTkLabel] = None
+        self._greeting_label: Optional[ctk.CTkLabel] = None
+        self._clock_label: Optional[ctk.CTkLabel] = None
+        self._date_label: Optional[ctk.CTkLabel] = None
+        self._message_label: Optional[ctk.CTkLabel] = None
+        self._banner_label: Optional[ctk.CTkLabel] = None
+
+        self._username_entry: Optional[ctk.CTkEntry] = None
+        self._password_entry: Optional[ctk.CTkEntry] = None
+        self._login_button: Optional[ctk.CTkButton] = None
+
+        self._user_buttons: list[ctk.CTkButton] = []
+        self._session_chips: list[ctk.CTkButton] = []
+        self._power_buttons: dict[str, ctk.CTkButton] = {}
+        self._music_button: Optional[ctk.CTkButton] = None
+
+        self._after_ids: list[str] = []
+
         self._setup_music()
 
-    def _setup_music(self):
-        """Create the background music player from the [sound] config."""
+    # ------------------------------------------------------------------
+    # Config helpers
+    # ------------------------------------------------------------------
+    def c(self, name: str) -> str:
+        """Return a color value from the config."""
+        return self.config.get_color("colors", name)
+
+    # ------------------------------------------------------------------
+    # Music
+    # ------------------------------------------------------------------
+    def _setup_music(self) -> None:
         cfg = self.config
         if not cfg.get_bool("sound", "music", True):
             return
@@ -131,42 +161,37 @@ class GreeterApp:
                                    command=command)
         self.music = player if player.available() else None
 
-    def c(self, name):
-        return self.screen.color(self.config.get_color("colors", name))
-
-    def _make_stars(self):
-        if not self.config.get_bool("ui", "stars", True):
-            return
-        rng = random.Random(31415)
-        count = min(400, self.screen.width * self.screen.height // 12000)
-        for _ in range(count):
-            x = rng.randrange(0, self.screen.width)
-            y = rng.randrange(0, self.screen.height)
-            size = 1 if rng.random() < 0.85 else 2
-            self.stars.append((x, y, size))
-
-    def hint(self, name, default=None):
+    # ------------------------------------------------------------------
+    # LightDM hints
+    # ------------------------------------------------------------------
+    def hint(self, name: str, default=None):
         if self.client is None:
             return default
         return self.client.hint(name, default)
 
-    def hint_bool(self, name, default=False):
+    def hint_bool(self, name: str, default: bool = False) -> bool:
         if self.client is None:
             return default
         return self.client.hint_bool(name, default)
 
-    def hint_int(self, name, default=0):
+    def hint_int(self, name: str, default: int = 0) -> int:
         if self.client is None:
             return default
         return self.client.hint_int(name, default)
 
-    def attach_client(self, client):
+    def attach_client(self, client: GreeterClient) -> None:
         self.client = client
 
-    def start(self):
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+    def start(self) -> int:
         signal.signal(signal.SIGTERM, self._on_signal)
         signal.signal(signal.SIGINT, self._on_signal)
         signal.signal(signal.SIGHUP, self._on_signal)
+
+        self._build_ui()
+
         if self.client is not None:
             try:
                 self.client.connect()
@@ -175,145 +200,459 @@ class GreeterApp:
                 return self.exit_code
         else:
             self.on_connected()
+
         self._reschedule_clock()
+        self._arm_blink()
+        self._arm_autologin()
         if self.music is not None:
             self.music.start()
-        try:
-            return self.run()
-        finally:
-            if self.music is not None:
-                self.music.stop()
 
-    def _on_signal(self, signum, frame):
+        # Poll the LightDM fd on Tk's event loop
+        self._poll_lightdm()
+
+        self.root.mainloop()
+
+        if self.music is not None:
+            self.music.stop()
+        return self.exit_code
+
+    def _on_signal(self, signum, frame) -> None:
         self.running = False
+        if self.root is not None:
+            self.root.quit()
 
-    def _fail(self, text):
+    def _fail(self, text: str) -> None:
         self.exit_code = 1
         self.running = False
         print("spacer: %s" % text, file=sys.stderr)
+        if self.root is not None:
+            self.root.quit()
 
-    def run(self):
-        fds = [self.screen.fileno()]
-        if self.client is not None:
-            fds.append(self.client.fileno())
-        while self.running:
-            now = time.monotonic()
-            timeout = self._next_timeout(now)
-            if timeout is None or timeout > 0.2:
-                timeout = 0.2
-            try:
-                readable, _, _ = select.select(fds, [], [], timeout)
-            except InterruptedError:
-                continue
-            self.screen.process_events(self.on_event)
-            if self.client is not None:
-                try:
-                    alive = self.client.pump()
-                except Exception as exc:
-                    self._fail("daemon communication error: %s" % exc)
-                    alive = False
-                if not alive:
-                    self.running = False
-            self._process_timers(time.monotonic())
-            if self.music is not None:
-                self.music.poll()
-            self._flush_dirty()
-        self.screen.close()
-        return self.exit_code
+    # ------------------------------------------------------------------
+    # UI construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        self.root = ctk.CTk()
+        self.root.title("Spacer")
+        self.root.attributes("-fullscreen", True)
+        self.root.configure(fg_color=self.c("background_top"))
 
-    def _next_timeout(self, now):
-        deadlines = []
-        for deadline in (self._clock_deadline, self._blink_deadline, self._autologin_deadline):
-            if deadline is not None:
-                deadlines.append(deadline)
-        if not deadlines:
-            return 0.5
-        return max(0.001, min(deadlines) - now)
+        self.root.bind("<Key>", self._on_key)
+        self.root.bind("<Button-1>", self._on_button_press)
+        self.root.bind("<Motion>", self._on_motion)
+        self.root.bind("<Escape>", lambda _e: self.on_escape())
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-    def _process_timers(self, now):
-        if self._clock_deadline is not None and now >= self._clock_deadline:
-            self._clock_deadline = None
-            self._reschedule_clock()
-            self._dirty_clock = True
-        if self._blink_deadline is not None and now >= self._blink_deadline:
-            self._blink_deadline = None
-            self.blink_on = not self.blink_on
-            self._arm_blink()
-            self._dirty_input = True
-        if self._autologin_deadline is not None and now >= self._autologin_deadline:
-            self._autologin_deadline = None
-            self._autologin_tick()
+        # Centered column container
+        self._container = ctk.CTkFrame(self.root, fg_color="transparent")
+        self._container.place(relx=0.5, rely=0.5, anchor="center")
 
-    def _flush_dirty(self):
-        """Repaint the minimal area for timer-driven changes.
+        # Brand
+        brand = self.config.get("ui", "brand", "Spacer")
+        self._brand_label = ctk.CTkLabel(
+            self._container,
+            text=brand,
+            font=ctk.CTkFont(family="DejaVu Sans", size=12),
+            text_color=self.c("text_dim"),
+        )
+        self._brand_label.pack(pady=(0, 20))
 
-        A full :meth:`draw_all` is a screen-sized repaint; the clock, the
-        blinking cursor and the autologin countdown only change a small
-        region, so they get dedicated partial repaints instead.
-        """
-        if self._dirty:
-            self.draw_all()
+        # Greeting
+        greeting = self.config.get("ui", "greeting", "Welcome")
+        self._greeting_label = ctk.CTkLabel(
+            self._container,
+            text=greeting,
+            font=ctk.CTkFont(family="DejaVu Sans", size=18, weight="bold"),
+            text_color=self.c("text_dim"),
+        )
+        self._greeting_label.pack(pady=(0, 30))
+
+        # Clock / date
+        self._clock_date_frame = ctk.CTkFrame(self._container, fg_color="transparent")
+        self._clock_date_frame.pack(pady=(0, 40))
+
+        self._clock_label = ctk.CTkLabel(
+            self._clock_date_frame,
+            text="",
+            font=ctk.CTkFont(family="DejaVu Sans", size=24, weight="bold"),
+            text_color=self.c("text_bright"),
+        )
+        self._clock_label.pack()
+
+        self._date_label = ctk.CTkLabel(
+            self._clock_date_frame,
+            text="",
+            font=ctk.CTkFont(family="DejaVu Sans", size=13),
+            text_color=self.c("text"),
+        )
+        self._date_label.pack()
+
+        # Users area (scrollable)
+        self._users_frame = ctk.CTkScrollableFrame(
+            self._container,
+            fg_color="transparent",
+            width=480,
+            height=400,
+        )
+
+        # Auth area (manual mode)
+        self._auth_frame = ctk.CTkFrame(self._container, fg_color="transparent")
+
+        self._username_entry = ctk.CTkEntry(
+            self._auth_frame,
+            placeholder_text="Username",
+            width=360,
+            font=ctk.CTkFont(family="DejaVu Sans", size=14),
+        )
+        self._username_entry.pack(pady=(0, 10))
+
+        self._password_entry = ctk.CTkEntry(
+            self._auth_frame,
+            placeholder_text="Password",
+            show="•",
+            width=360,
+            font=ctk.CTkFont(family="DejaVu Sans", size=14),
+        )
+        self._password_entry.pack(pady=(0, 10))
+
+        self._login_button = ctk.CTkButton(
+            self._auth_frame,
+            text="Log In",
+            command=self._on_login_click,
+            width=100,
+            fg_color=self.c("accent"),
+            hover_color=self.c("border_focus"),
+        )
+        self._login_button.pack()
+
+        # Message label
+        self._message_label = ctk.CTkLabel(
+            self._container,
+            text="",
+            font=ctk.CTkFont(family="DejaVu Sans", size=12),
+            text_color=self.c("text_dim"),
+            wraplength=400,
+        )
+        self._message_label.pack(pady=(10, 0))
+
+        # Session chips
+        self._chips_frame = ctk.CTkFrame(self._container, fg_color="transparent")
+
+        # Power buttons (bottom right)
+        self._power_frame = ctk.CTkFrame(self.root, fg_color="transparent")
+        self._power_frame.place(relx=1.0, rely=1.0, anchor="se", x=-20, y=-20)
+
+        for key in ("suspend", "restart", "poweroff"):
+            btn = ctk.CTkButton(
+                self._power_frame,
+                text=POWER_BUTTON_LABELS[key],
+                width=80,
+                height=32,
+                command=lambda k=key: self.power_action(k),
+                fg_color="transparent",
+                hover_color=self.c("surface_hover"),
+                text_color=self.c("text_dim"),
+                border_width=1,
+                border_color=self.c("border"),
+            )
+            btn.pack(side="right", padx=5)
+            self._power_buttons[key] = btn
+
+        # Music button (bottom left)
+        if self.music is not None:
+            self._music_button = ctk.CTkButton(
+                self.root,
+                text="Music On",
+                width=90,
+                height=28,
+                command=self._on_music_click,
+                fg_color="transparent",
+                hover_color=self.c("surface_hover"),
+                text_color=self.c("text_dim"),
+                border_width=1,
+                border_color=self.c("border"),
+            )
+            self._music_button.place(relx=0.0, rely=1.0, anchor="sw", x=20, y=-20)
+
+        # Autologin banner
+        self._banner_label = ctk.CTkLabel(
+            self._container,
+            text="",
+            font=ctk.CTkFont(family="DejaVu Sans", size=12),
+            text_color=self.c("text_dim"),
+        )
+
+        self._refresh_ui()
+
+    # ------------------------------------------------------------------
+    # UI refresh
+    # ------------------------------------------------------------------
+    def _refresh_ui(self) -> None:
+        """Rebuild the UI based on current state."""
+        for btn in self._user_buttons:
+            btn.destroy()
+        self._user_buttons = []
+
+        for chip in self._session_chips:
+            chip.destroy()
+        self._session_chips = []
+
+        self._users_frame.pack_forget()
+        self._auth_frame.pack_forget()
+        self._chips_frame.pack_forget()
+        self._banner_label.pack_forget()
+
+        if self.state == STATE_BLANK:
             return
-        changed = False
-        if self._dirty_banner:
-            self._dirty_banner = False
-            self._redraw_banner()
-            changed = True
-        if self._dirty_clock:
-            self._dirty_clock = False
-            self._redraw_clock()
-            changed = True
-        if self._dirty_input:
-            self._dirty_input = False
-            self._redraw_input()
-            changed = True
-        if changed:
-            self.screen.sync()
 
-    def _reschedule_clock(self):
-        now = time.time()
-        self._clock_deadline = time.monotonic() + (60 - int(now % 60))
+        # Users list
+        if not self.manual_mode and self.entries:
+            self._users_frame.pack(pady=(0, 20))
+            for index, entry in enumerate(self.entries):
+                selected = index == self.entry_index
+                btn = ctk.CTkButton(
+                    self._users_frame,
+                    text=entry["label"],
+                    width=440,
+                    height=40,
+                    fg_color=self.c("surface_active") if selected else self.c("surface"),
+                    hover_color=self.c("surface_hover"),
+                    text_color=self.c("text_bright" if selected else "text"),
+                    anchor="w",
+                    command=lambda idx=index: self._on_user_click(idx),
+                )
+                btn.pack(pady=2, padx=10)
+                self._user_buttons.append(btn)
+        elif self.manual_mode:
+            self._auth_frame.pack(pady=(0, 20))
 
-    def _arm_blink(self):
-        if self.state == STATE_PROMPT or (self.state == STATE_SELECT and self.manual_mode):
-            self._blink_deadline = time.monotonic() + 0.5
-        else:
-            self._blink_deadline = None
-            self.blink_on = True
+        # Session chips
+        if self.sessions_visible():
+            self._chips_frame.pack(pady=(0, 20))
+            current = self.session_index()
+            for i, session in enumerate(self.sessions):
+                chip = ctk.CTkButton(
+                    self._chips_frame,
+                    text=session["name"],
+                    width=90,
+                    height=30,
+                    fg_color=self.c("surface_active") if i == current else self.c("surface"),
+                    hover_color=self.c("surface_hover"),
+                    text_color=self.c("text_bright" if i == current else "text_dim"),
+                    command=lambda idx=i: self._on_session_click(idx),
+                )
+                chip.pack(side="left", padx=5)
+                self._session_chips.append(chip)
 
-    def _arm_autologin(self):
+        # Autologin banner
         if self.autologin_seconds is not None:
-            self._autologin_deadline = time.monotonic() + 1.0
+            self._update_banner()
+            self._banner_label.pack(pady=(10, 0))
+
+        self._update_message()
+
+    def _update_clock(self) -> None:
+        now = datetime.datetime.now()
+        if self._clock_label is not None:
+            self._clock_label.configure(
+                text=now.strftime(self.config.get("clock", "time_format", "%H:%M")))
+        if self._date_label is not None:
+            self._date_label.configure(
+                text=now.strftime(self.config.get("clock", "date_format",
+                                                    "%A, %d %B %Y")))
+
+    def _update_banner(self) -> None:
+        if self._banner_label is not None and self.autologin_seconds is not None:
+            if self.autologin_user:
+                text = "Automatic login as %s in %d…" % (
+                    self.autologin_user, self.autologin_seconds)
+            else:
+                text = "Automatic guest login in %d…" % self.autologin_seconds
+            self._banner_label.configure(text=text)
+
+    def _update_message(self) -> None:
+        if self._message_label is not None:
+            if self.message:
+                text, kind = self.message
+                self._message_label.configure(
+                    text=text,
+                    text_color=MESSAGE_COLORS.get(kind, "#57c7ff"),
+                )
+            else:
+                self._message_label.configure(text="")
+
+    # ------------------------------------------------------------------
+    # Event handlers
+    # ------------------------------------------------------------------
+    def _on_key(self, event) -> None:
+        if self.wake():
+            return
+        if self.autologin_seconds is not None:
+            self.cancel_autologin()
+
+        keysym = event.keysym
+        if keysym in ("Return", "KP_Enter"):
+            self.on_return()
+        elif keysym == "Tab":
+            self.on_tab(backward=bool(event.state & 0x0001))
+        elif keysym == "Escape":
+            self.on_escape()
+        elif keysym == "BackSpace":
+            field = self._focused_entry()
+            if field is not None:
+                field.delete(len(field.get()) - 1, "end")
+        elif keysym in ("Left", "Right"):
+            self.on_arrow(1 if keysym == "Right" else -1, horizontal=True)
+        elif keysym in ("Up", "Down"):
+            self.on_arrow(1 if keysym == "Down" else -1, horizontal=False)
+        elif keysym == "Delete":
+            field = self._focused_entry()
+            if field is not None:
+                field.delete(0, "end")
+        elif len(keysym) == 1 and keysym.isprintable():
+            field = self._focused_entry()
+            if field is not None and len(field.get()) < 256:
+                field.insert("end", keysym)
+
+    def _focused_entry(self) -> Optional[ctk.CTkEntry]:
+        if self.focus == "username" and self._username_entry is not None:
+            return self._username_entry
+        if self.focus == "password" and self._password_entry is not None:
+            return self._password_entry
+        return None
+
+    def _on_button_press(self, event) -> None:
+        pass  # CTk handles clicks via button commands
+
+    def _on_motion(self, event) -> None:
+        pass
+
+    def _on_close(self) -> None:
+        self.running = False
+        if self.root is not None:
+            self.root.quit()
+
+    def _on_user_click(self, index: int) -> None:
+        if self.autologin_seconds is not None:
+            self.cancel_autologin()
+        entry = self.entries[index]
+        was_selected = self.entry_index == index
+        self.entry_index = index
+        if entry["kind"] in (KIND_MANUAL, KIND_GUEST) or was_selected:
+            self.activate_entry(entry)
         else:
-            self._autologin_deadline = None
+            self.focus = "users"
+            self._refresh_ui()
 
-    def set_message(self, text, kind="info"):
+    def _on_session_click(self, index: int) -> None:
+        if index < len(self.sessions):
+            self.selected_session = self.sessions[index]["key"]
+            self._refresh_ui()
+
+    def _on_login_click(self) -> None:
+        if self.state == STATE_PROMPT:
+            self.submit_response()
+        elif (self.state == STATE_SELECT and self.manual_mode
+              and self._username_entry is not None
+              and self._username_entry.get()):
+            self.start_auth(self._username_entry.get())
+
+    def _on_music_click(self) -> None:
+        if self.music is not None:
+            self.music.toggle()
+
+    # ------------------------------------------------------------------
+    # LightDM polling
+    # ------------------------------------------------------------------
+    def _poll_lightdm(self) -> None:
+        if self.client is not None and self.client.fileno() is not None:
+            try:
+                r, _, _ = select.select(
+                    [self.client.fileno()], [], [], 0)
+                if r:
+                    alive = self.client.pump()
+                    if not alive:
+                        self.running = False
+                        self.root.quit()
+                        return
+            except Exception:
+                pass
+        if self.running:
+            self.root.after(50, self._poll_lightdm)
+
+    # ------------------------------------------------------------------
+    # Timer helpers
+    # ------------------------------------------------------------------
+    def _schedule(self, callback, ms: int) -> str:
+        aid = self.root.after(ms, callback)
+        self._after_ids.append(aid)
+        return aid
+
+    def _cancel_all_after(self) -> None:
+        for aid in self._after_ids:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        self._after_ids = []
+
+    def _reschedule_clock(self) -> None:
+        self._update_clock()
+        self._schedule(self._reschedule_clock, 1000)
+
+    def _arm_blink(self) -> None:
+        pass  # CTk entries have native blinking cursors
+
+    def _arm_autologin(self) -> None:
+        if self.autologin_seconds is not None:
+            self._schedule(self._autologin_tick, 1000)
+
+    # ------------------------------------------------------------------
+    # State machine
+    # ------------------------------------------------------------------
+    def set_message(self, text: str, kind: str = "info") -> None:
         self.message = (text, kind)
+        self._update_message()
 
-    def on_connected(self):
+    def on_connected(self) -> None:
         autologin_user = self.hint("autologin-user")
         autologin_guest = self.hint_bool("autologin-guest")
         timeout = self.hint_int("autologin-timeout")
-        if (autologin_user or autologin_guest) and timeout > 0 and self.client is not None:
+        if ((autologin_user or autologin_guest)
+                and timeout > 0 and self.client is not None):
             self.autologin_user = autologin_user
             self.autologin_seconds = timeout
             self.state = STATE_SELECT
             self._arm_autologin()
-            self._dirty = True
+            self._refresh_ui()
             return
         self.to_select()
 
-    def to_select(self):
+    def to_select(self) -> None:
         self.entries = []
         for user in self.users:
-            self.entries.append({"kind": KIND_USER, "user": user, "label": user["real_name"]})
+            self.entries.append({
+                "kind": KIND_USER,
+                "user": user,
+                "label": user["real_name"],
+            })
         if self.hint_bool("has-guest-account"):
-            self.entries.append({"kind": KIND_GUEST, "user": None, "label": "Guest Session"})
+            self.entries.append({
+                "kind": KIND_GUEST,
+                "user": None,
+                "label": "Guest Session",
+            })
         if self.hint_bool("show-manual-login") or not self.entries:
-            self.entries.append({"kind": KIND_MANUAL, "user": None, "label": "Manual Login"})
+            self.entries.append({
+                "kind": KIND_MANUAL,
+                "user": None,
+                "label": "Manual Login",
+            })
         self.manual_mode = False
-        self.username_input.clear()
-        self.password_input.clear()
+        if self._username_entry is not None:
+            self._username_entry.delete(0, "end")
+        if self._password_entry is not None:
+            self._password_entry.delete(0, "end")
         self.responses = []
         self.responses_needed = 0
         self.prompt_text = ""
@@ -321,33 +660,19 @@ class GreeterApp:
         selected = self.hint("select-user")
         self.entry_index = 0
         for i, entry in enumerate(self.entries):
-            if entry["kind"] == KIND_USER and entry["user"]["name"] == selected:
+            if (entry["kind"] == KIND_USER
+                    and entry["user"]["name"] == selected):
                 self.entry_index = i
                 break
-        self._clamp_scroll()
-        if not self.entries:
-            self.manual_mode = True
-        if self.manual_mode:
-            self.focus = "username"
-        else:
-            self.focus = "users"
-        self._arm_blink()
-        self._dirty = True
+        self.focus = "username" if self.manual_mode else "users"
+        self._refresh_ui()
 
-    def _clamp_scroll(self):
-        max_visible = self.config.get_int("layout", "max_visible_users", 10)
-        if len(self.entries) <= max_visible:
-            self.scroll = 0
-            return
-        self.scroll = min(max(0, self.entry_index - max_visible + 1),
-                          len(self.entries) - max_visible)
-
-    def current_entry(self):
+    def current_entry(self) -> Optional[dict]:
         if 0 <= self.entry_index < len(self.entries):
             return self.entries[self.entry_index]
         return None
 
-    def activate_entry(self, entry):
+    def activate_entry(self, entry: Optional[dict]) -> None:
         if entry is None:
             return
         if entry["kind"] == KIND_USER:
@@ -357,38 +682,35 @@ class GreeterApp:
         elif entry["kind"] == KIND_MANUAL:
             self.manual_mode = True
             self.focus = "username"
-            self._arm_blink()
-            self._dirty = True
+            self._refresh_ui()
 
-    def start_auth(self, username):
+    def start_auth(self, username: str) -> None:
         self._reset_auth()
         if self.client is None:
-            self.set_message("smoke mode: would authenticate %s" % username, "info")
-            self._dirty = True
+            self.set_message(
+                "smoke mode: would authenticate %s" % username, "info")
             return
         self.state = STATE_AUTH
         self.client.authenticate(username)
-        self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def start_guest_auth(self):
+    def start_guest_auth(self) -> None:
         self._reset_auth()
         if self.client is None:
-            self.set_message("smoke mode: would start guest session", "info")
-            self._dirty = True
+            self.set_message(
+                "smoke mode: would start guest session", "info")
             return
         self.state = STATE_AUTH
         self.client.authenticate_as_guest()
-        self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def _reset_auth(self):
+    def _reset_auth(self) -> None:
         self.responses = []
         self.responses_needed = 0
         self.prompt_text = ""
         self.message = None
 
-    def on_prompt(self, username, messages):
+    def on_prompt(self, username: str, messages: list) -> None:
         self.responses = []
         self.responses_needed = 0
         self.prompt_text = ""
@@ -406,27 +728,28 @@ class GreeterApp:
             elif style == protocol.PAM_TEXT_INFO:
                 self.set_message(text, "info")
         if self.responses_needed > 0:
-            self.password_input.clear()
+            if self._password_entry is not None:
+                self._password_entry.delete(0, "end")
             self.state = STATE_PROMPT
             self.focus = "password"
-            self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def submit_response(self):
+    def submit_response(self) -> None:
         if self.responses_needed <= 0:
             return
-        self.responses.append(self.password_input.text)
-        self.password_input.clear()
+        pw = self._password_entry.get() if self._password_entry is not None else ""
+        self.responses.append(pw)
+        if self._password_entry is not None:
+            self._password_entry.delete(0, "end")
         self.responses_needed -= 1
         if self.responses_needed == 0:
             if self.client is not None:
                 self.client.respond(self.responses)
             self.responses = []
             self.state = STATE_AUTH
-        self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def on_end_authentication(self, username, result):
+    def on_end_authentication(self, username: str, result: int) -> None:
         if result == 0:
             self.state = STATE_STARTING
             self.set_message("Starting session…", "info")
@@ -435,14 +758,17 @@ class GreeterApp:
                 self.client.start_session(session)
             else:
                 self.running = False
+                if self.root is not None:
+                    self.root.quit()
         else:
             self.set_message(
-                protocol.PAM_RESULTS.get(result, "Authentication failed (%d)" % result),
+                protocol.PAM_RESULTS.get(
+                    result, "Authentication failed (%d)" % result),
                 "error")
             self.to_select()
-        self._dirty = True
+        self._refresh_ui()
 
-    def chosen_session(self):
+    def chosen_session(self) -> str:
         if self.selected_session is not None:
             return self.selected_session
         default = self.hint("default-session")
@@ -450,29 +776,31 @@ class GreeterApp:
             return default
         return ""
 
-    def on_session_result(self, result):
+    def on_session_result(self, result: int) -> None:
         if result == 0:
             self.running = False
             self.exit_code = 0
+            if self.root is not None:
+                self.root.quit()
         else:
-            self.set_message("Failed to start session (error %d)" % result, "error")
+            self.set_message(
+                "Failed to start session (error %d)" % result, "error")
             self.to_select()
-        self._dirty = True
+        self._refresh_ui()
 
-    def on_idle(self):
+    def on_idle(self) -> None:
         self.state = STATE_BLANK
-        self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def on_reset(self):
+    def on_reset(self) -> None:
         self.autologin_seconds = None
-        self._autologin_deadline = None
         self.on_connected()
 
-    def _autologin_tick(self):
+    def _autologin_tick(self) -> None:
         if self.autologin_seconds is None:
             return
         self.autologin_seconds -= 1
+        self._update_banner()
         if self.autologin_seconds <= 0:
             self.autologin_seconds = None
             if self.client is not None:
@@ -482,95 +810,35 @@ class GreeterApp:
                     self.set_message(str(exc), "error")
                 self._reset_auth()
                 self.state = STATE_AUTH
-            self._dirty = True
+            self._refresh_ui()
         else:
-            self._arm_autologin()
-            self._dirty_banner = True
+            self._schedule(self._autologin_tick, 1000)
 
-    def cancel_autologin(self):
+    def cancel_autologin(self) -> None:
         if self.autologin_seconds is not None:
             self.autologin_seconds = None
-            self._autologin_deadline = None
             self.to_select()
 
-    def wake(self):
+    def wake(self) -> bool:
         if self.state == STATE_BLANK:
             self.to_select()
-            self._dirty = True
+            self._refresh_ui()
             return True
         return False
 
-    def on_event(self, event):
-        if event.type == X.Expose:
-            self._dirty = True
-        elif event.type == X.KeyPress:
-            self.on_key(event)
-        elif event.type == X.ButtonPress:
-            self.on_button_press(event)
-        elif event.type == X.MotionNotify:
-            self.on_motion(event)
-
-    def on_key(self, event):
-        if self.wake():
-            return
-        if self.autologin_seconds is not None:
-            self.cancel_autologin()
-        data = event._data
-        shift = 1 if (data["state"] & X.ShiftMask) else 0
-        keysym = self.screen.display.keycode_to_keysym(data["detail"], shift)
-        if keysym == XK.XK_Return:
-            self.on_return()
-            return
-        if keysym == XK.XK_Tab:
-            self.on_tab(backward=(data["state"] & X.ShiftMask) != 0)
-            return
-        if keysym == XK.XK_Escape:
-            self.on_escape()
-            return
-        if keysym == XK.XK_BackSpace:
-            field = self.input_focus()
-            if field is not None:
-                field.backspace()
-                self._dirty = True
-            return
-        if keysym in (XK.XK_Left, XK.XK_Right):
-            self.on_arrow(1 if keysym == XK.XK_Right else -1, horizontal=True)
-            return
-        if keysym in (XK.XK_Up, XK.XK_Down):
-            self.on_arrow(1 if keysym == XK.XK_Down else -1, horizontal=False)
-            return
-        if keysym == XK.XK_Delete:
-            field = self.input_focus()
-            if field is not None:
-                field.clear()
-                self._dirty = True
-            return
-        char = keysym_to_string(keysym)
-        if char is None or ord(char) < 32:
-            return
-        field = self.input_focus()
-        if field is not None and len(field.text) < 256:
-            field.insert_char(char)
-            self._dirty = True
-
-    def input_focus(self):
-        if self.focus == "username":
-            return self.username_input
-        if self.focus == "password":
-            return self.password_input
-        return None
-
-    def on_return(self):
+    def on_return(self) -> None:
         if self.state == STATE_PROMPT:
             self.submit_response()
         elif self.state == STATE_SELECT:
             if self.manual_mode:
-                if self.focus == "username" and self.username_input.text:
-                    self.start_auth(self.username_input.text)
+                if (self.focus == "username"
+                        and self._username_entry is not None
+                        and self._username_entry.get()):
+                    self.start_auth(self._username_entry.get())
             else:
                 self.activate_entry(self.current_entry())
 
-    def on_tab(self, backward=False):
+    def on_tab(self, backward: bool = False) -> None:
         ring = self.focus_ring()
         if not ring:
             return
@@ -580,11 +848,10 @@ class GreeterApp:
             index = ring.index(self.focus)
             index = index - 1 if backward else index + 1
             self.focus = ring[index % len(ring)]
-        self._arm_blink()
-        self._dirty = True
+        self._refresh_ui()
 
-    def focus_ring(self):
-        ring = []
+    def focus_ring(self) -> list[str]:
+        ring: list[str] = []
         if not self.manual_mode and self.entries:
             ring.append("users")
         if self.manual_mode:
@@ -601,35 +868,36 @@ class GreeterApp:
             ring.extend(["suspend", "restart", "poweroff"])
         return ring
 
-    def on_escape(self):
+    def on_escape(self) -> None:
         if self.state in (STATE_PROMPT, STATE_AUTH):
             if self.client is not None:
                 self.client.cancel_authentication()
-            self.password_input.clear()
+            if self._password_entry is not None:
+                self._password_entry.delete(0, "end")
             self.responses = []
             self.responses_needed = 0
             self.to_select()
         elif self.state == STATE_SELECT and self.manual_mode:
             self.manual_mode = False
             self.focus = "users"
-            self._dirty = True
+            self._refresh_ui()
 
-    def on_arrow(self, direction, horizontal):
+    def on_arrow(self, direction: int, horizontal: bool) -> None:
         if self.state != STATE_SELECT:
             return
         if self.focus == "users" and not horizontal:
             if self.entries:
-                self.entry_index = (self.entry_index + direction) % len(self.entries)
-                self._clamp_scroll()
-                self._dirty = True
+                self.entry_index = (
+                    self.entry_index + direction) % len(self.entries)
+                self._refresh_ui()
         elif self.focus == "sessions" and horizontal:
             if self.sessions:
                 current = self.session_index()
                 self.selected_session = self.sessions[
                     (current + direction) % len(self.sessions)]["key"]
-                self._dirty = True
+                self._refresh_ui()
 
-    def session_index(self):
+    def session_index(self) -> int:
         if self.selected_session is None:
             return 0
         for i, session in enumerate(self.sessions):
@@ -637,436 +905,17 @@ class GreeterApp:
                 return i
         return 0
 
-    def on_motion(self, event):
-        x, y = event._data["event_x"], event._data["event_y"]
-        hovered = self.hit_test(x, y)
-        user_index = self.hit_user_index(x, y)
-        if hovered != self.hover or user_index != self.hover_user_index:
-            self.hover = hovered
-            self.hover_user_index = user_index
-            self._dirty = True
+    def sessions_visible(self) -> bool:
+        return (len(self.sessions) > 1
+                and self.state in (STATE_SELECT, STATE_AUTH, STATE_PROMPT))
 
-    def on_button_press(self, event):
-        if self.wake():
-            return
-        if self.autologin_seconds is not None:
-            self.cancel_autologin()
-        x, y = event._data["event_x"], event._data["event_y"]
-        target = self.hit_test(x, y)
-        self.hover = target
-        if target is None:
-            return
-        if target == "users":
-            index = self.hit_user_index(x, y)
-            if index is None:
-                return
-            entry = self.entries[index]
-            was_selected = self.entry_index == index
-            self.entry_index = index
-            if entry["kind"] in (KIND_MANUAL, KIND_GUEST) or was_selected:
-                self.activate_entry(entry)
-            else:
-                self.focus = "users"
-                self._dirty = True
-        elif target == "username":
-            self.focus = "username"
-            self._arm_blink()
-            self._dirty = True
-        elif target == "password":
-            if self.state == STATE_PROMPT:
-                self.focus = "password"
-                self._arm_blink()
-                self._dirty = True
-        elif target == "sessions":
-            self.focus = "sessions"
-            for chip_index, chip_rect in self.rects.get("chips", []):
-                if chip_index < len(self.sessions) and self.point_in(chip_rect, x, y):
-                    self.selected_session = self.sessions[chip_index]["key"]
-                    break
-            self._dirty = True
-        elif target == "login":
-            if self.state == STATE_PROMPT:
-                self.submit_response()
-            elif self.state == STATE_SELECT and self.manual_mode and self.username_input.text:
-                self.start_auth(self.username_input.text)
-        elif target == "music":
-            self.music.toggle()
-            self._dirty = True
-        elif target in self.power_buttons:
-            self.power_action(target)
-
-    def hit_test(self, x, y):
-        if (self.music is not None and self.music_button.rect
-                and self.point_in(self.music_button.rect, x, y)):
-            return "music"
-        for key, button in self.power_buttons.items():
-            if self.point_in(button.rect, x, y):
-                return key
-        login = self.rects.get("login")
-        if login and self.point_in(login, x, y):
-            return "login"
-        password = self.rects.get("password")
-        if password and self.point_in(password, x, y):
-            return "password"
-        username = self.rects.get("username")
-        if username and self.point_in(username, x, y):
-            return "username"
-        if self.hit_user_index(x, y) is not None:
-            return "users"
-        for chip_index, chip_rect in self.rects.get("chips", []):
-            if self.point_in(chip_rect, x, y):
-                return "sessions"
-        return None
-
-    def hit_user_index(self, x, y):
-        for index, rect in self.rects.get("user_rects", {}).items():
-            if self.point_in(rect, x, y):
-                return index
-        return None
-
-    def point_in(self, rect, x, y):
-        rx, ry, rw, rh = rect
-        return rx <= x < rx + rw and ry <= y < ry + rh
-
-    def sessions_visible(self):
-        return len(self.sessions) > 1 and self.state in (STATE_SELECT, STATE_AUTH, STATE_PROMPT)
-
-    def power_action(self, kind):
+    def power_action(self, kind: str) -> None:
         command = self.config.get("power", "%s_command" % kind)
         if not command:
             return
         self.set_message(POWER_ACTION_LABELS.get(kind, "…"), "info")
-        self._dirty = True
         try:
             subprocess.Popen(shlex.split(command), start_new_session=True)
         except OSError as exc:
-            self.set_message("Failed to run %s: %s" % (command, exc), "error")
-
-    def layout(self):
-        W = self.screen.width
-        H = self.screen.height
-        cfg = self.config
-        col_w = cfg.get_int("layout", "column_width", 480)
-        col_w = min(max(col_w, 300), int(W * 0.9))
-        cx = W // 2
-        x0 = (W - col_w) // 2
-        item_h = cfg.get_int("layout", "user_item_height", 44)
-        gap = cfg.get_int("layout", "user_gap", 8)
-        rects = {}
-        clock_font = self.screen.font("clock")
-        clock_h = clock_font.height if clock_font else 24
-        if cfg.get_bool("ui", "show_clock", True):
-            rects["clock_y"] = int(H * 0.145)
-            rects["date_y"] = int(rects["clock_y"] + clock_h + 12)
-        else:
-            rects["clock_y"] = None
-            rects["date_y"] = int(H * 0.14)
-        rects["greeting_y"] = int(H * 0.095)
-        max_visible = cfg.get_int("layout", "max_visible_users", 10)
-        self._clamp_scroll()
-        visible = min(len(self.entries), max_visible)
-        users_top = int(H * 0.30)
-        user_rects = {}
-        for i in range(visible):
-            index = self.scroll + i
-            y = users_top + i * (item_h + gap)
-            user_rects[index] = (x0, y, col_w, item_h)
-        rects["user_rects"] = user_rects
-        users_bottom = users_top + visible * (item_h + gap) - gap
-        if visible:
-            row_y = users_bottom + 42
-        else:
-            row_y = int(H * 0.46)
-        if self.manual_mode:
-            rects["username"] = (x0, row_y, col_w, item_h)
-            rects["password"] = (x0, row_y + item_h + 10, col_w - 100, item_h)
-            rects["login"] = (x0 + col_w - 92, row_y + item_h + 10, 92, item_h)
-            rects["message_y"] = int(row_y - 14)
-            rects["chips_y"] = int(row_y + 2 * (item_h + 10))
-        else:
-            rects["password"] = (x0, row_y, col_w - 100, item_h)
-            rects["login"] = (x0 + col_w - 92, row_y, 92, item_h)
-            rects["message_y"] = int(row_y - 14)
-            rects["chips_y"] = int(row_y + item_h + 18)
-        rects["chips"] = self._layout_chips(W, cx, item_h, rects["chips_y"])
-        if self.config.get_bool("power", "show_power", True):
-            power_y = H - 56
-            power_h = 36
-            x = W - 24
-            for key in ("suspend", "restart", "poweroff"):
-                x -= 88
-                self.power_buttons[key].rect = (x, power_y, 88, power_h)
-                x -= 10
-        if self.music is not None:
-            self.music_button.rect = (24, H - 92, 108, 32)
-        rects["brand_y"] = H - 18
-        rects["brand_x"] = 24
-        rects["banner_y"] = int(H * 0.44)
-        self.rects = rects
-
-    def _layout_chips(self, W, cx, item_h, chip_y):
-        if not self.sessions_visible():
-            return []
-        font = self.screen.font("regular")
-        chip_widths = []
-        total = 0
-        for session in self.sessions:
-            w = (font.width(session["name"]) + 34) if font else 90
-            chip_widths.append(w)
-            total += w
-        total += (len(self.sessions) - 1) * 10
-        if total <= W - 40:
-            x = cx - total // 2
-            return [(i, (x + sum(chip_widths[:i]) + 10 * i, chip_y, w, item_h - 8))
-                    for i, w in enumerate(chip_widths)]
-        current = self.session_index()
-        count = max(1, (W - 40) // (min(chip_widths) + 10))
-        start = max(0, min(current, len(self.sessions) - count))
-        x = 20
-        chips = []
-        for i in range(start, min(start + count, len(self.sessions))):
-            chips.append((i, (x, chip_y, chip_widths[i], item_h - 8)))
-            x += chip_widths[i] + 10
-        return chips
-
-    def _paint_background(self):
-        """Cache the gradient plus stars in a pixmap and paint it once."""
-        screen = self.screen
-        if self._background is None:
-            pixmap = screen.gradient_pixmap(
-                self.c("background_top"), self.c("background_bottom"))
-            if self.stars:
-                gc = pixmap.create_gc(foreground=self.c("stars"))
-                for x, y, size in self.stars:
-                    pixmap.fill_rectangle(gc, x, y, size, size)
-            self._background = pixmap
-        gc = screen.gc(fg=screen.white)
-        screen.window.copy_area(gc, self._background, 0, 0,
-                                screen.width, screen.height, 0, 0)
-
-    def _copy_background(self, x, y, w, h):
-        """Restore a rectangular region from the cached background."""
-        if self._background is None:
-            self._paint_background()
-        if w <= 0 or h <= 0:
-            return
-        gc = self.screen.gc(fg=self.screen.white)
-        self.screen.window.copy_area(
-            gc, self._background, int(x), int(y), int(w), int(h),
-            int(x), int(y))
-
-    def _clear_dirty(self):
-        self._dirty = False
-        self._dirty_clock = False
-        self._dirty_input = False
-        self._dirty_banner = False
-
-    def draw_all(self):
-        screen = self.screen
-        self._paint_background()
-        if self.state == STATE_BLANK:
-            draw.fill(screen, 0, 0, screen.width, screen.height, self.screen.black)
-            self._clear_dirty()
-            screen.sync()
-            return
-        self.layout()
-        regular = screen.font("regular")
-        small = screen.font("small")
-        clock_font = screen.font("clock")
-        rects = self.rects
-        brand = self.config.get("ui", "brand", "Spacer")
-        if brand and small:
-            draw.text_left(screen, small, self.c("text_dim"), rects["brand_x"],
-                           rects["brand_y"] - small.descent, brand)
-        greeting = self.config.get("ui", "greeting", "Welcome")
-        if greeting and regular:
-            draw.text_centered(screen, regular, self.c("text_dim"),
-                               screen.width // 2, rects["greeting_y"], greeting)
-        if rects.get("clock_y") and clock_font:
-            now = datetime.datetime.now()
-            time_text = now.strftime(self.config.get("clock", "time_format", "%H:%M"))
-            draw.text_centered(screen, clock_font, self.c("text_bright"),
-                               screen.width // 2, rects["clock_y"], time_text)
-        if rects.get("date_y") and regular:
-            now = datetime.datetime.now()
-            date_text = now.strftime(self.config.get("clock", "date_format", "%A, %d %B %Y"))
-            draw.text_centered(screen, regular, self.c("text"),
-                               screen.width // 2, rects["date_y"], date_text)
-        self.draw_entries(rects, regular)
-        self.draw_inputs(rects, regular)
-        self.draw_chips(rects, regular)
-        self.draw_message(rects, regular)
-        self.draw_power(regular)
-        self.draw_music()
-        self.draw_banner(clock_font, regular)
-        self._clear_dirty()
-        screen.sync()
-
-    def _redraw_clock(self):
-        rects = self.rects
-        clock_y = rects.get("clock_y")
-        date_y = rects.get("date_y")
-        if clock_y is None and date_y is None:
-            return
-        clock_font = self.screen.font("clock")
-        regular = self.screen.font("regular")
-        top = (clock_y if clock_y is not None else date_y) - \
-            (clock_font.ascent if clock_font else 20) - 2
-        bottom = (date_y if date_y is not None else clock_y) + \
-            (regular.descent if regular else 4) + 2
-        self._copy_background(0, top, self.screen.width, bottom - top)
-        now = datetime.datetime.now()
-        if clock_y is not None and clock_font:
-            draw.text_centered(
-                self.screen, clock_font, self.c("text_bright"),
-                self.screen.width // 2, clock_y,
-                now.strftime(self.config.get("clock", "time_format", "%H:%M")))
-        if date_y is not None and regular:
-            draw.text_centered(
-                self.screen, regular, self.c("text"),
-                self.screen.width // 2, date_y,
-                now.strftime(self.config.get("clock", "date_format",
-                                             "%A, %d %B %Y")))
-
-    def _redraw_input(self):
-        key = self.focus
-        if key not in ("username", "password"):
-            return
-        rect = self.rects.get(key)
-        widget = self.input_focus()
-        if rect is None or widget is None:
-            return
-        self._copy_background(*rect)
-        if key == "password" and self.state == STATE_AUTH:
-            x, y, w, h = rect
-            draw.fill(self.screen, x, y, w, h, self.c("surface"))
-            draw.outline(self.screen, x, y, w, h, self.c("border"))
-            font = self.screen.font("regular")
-            if font:
-                draw.text_vcenter(self.screen, font, self.c("text_dim"),
-                                  x + 12, y, h, "Authenticating…")
-            return
-        widget.rect = rect
-        widget.draw(self.screen, focused=True, blink_on=self.blink_on,
-                    accent_pixel=self.c("accent"))
-
-    def _redraw_banner(self):
-        if self.autologin_seconds is None:
-            self._dirty = True
-            return
-        rects = self.rects
-        y = rects.get("banner_y", int(self.screen.height * 0.44))
-        clock_font = self.screen.font("clock")
-        regular = self.screen.font("regular")
-        top = y - (clock_font.ascent if clock_font else 20) - 2
-        bottom = y + (clock_font.height if clock_font else 24) + 14
-        if regular:
-            bottom += regular.ascent + regular.descent
-        self._copy_background(0, top, self.screen.width, bottom - top)
-        self.draw_banner(clock_font, regular)
-
-    def draw_entries(self, rects, font):
-        if self.manual_mode or not self.entries:
-            return
-        for index, rect in rects["user_rects"].items():
-            entry = self.entries[index]
-            x, y, w, h = rect
-            selected = index == self.entry_index
-            hovered = index == self.hover_user_index and self.hover == "users"
-            if selected:
-                bg = "surface_active"
-            elif hovered:
-                bg = "surface_hover"
-            else:
-                bg = "surface"
-            draw.fill(self.screen, x, y, w, h, self.c(bg))
-            border = "border_focus" if selected else "border"
-            draw.outline(self.screen, x, y, w, h, self.c(border))
-            if font is None:
-                continue
-            label = entry["label"]
-            text_pixel = self.c("text_bright" if selected else "text")
-            sub = entry["user"]["name"] if entry["kind"] == KIND_USER else ""
-            draw.text_vcenter(self.screen, font, text_pixel, x + 14, y, h, label)
-            if sub:
-                name_w = font.width(label)
-                draw.text_vcenter(self.screen, font, self.c("text_dim"),
-                                  x + 14 + name_w + 12, y, h, sub)
-
-    def draw_inputs(self, rects, font):
-        if self.manual_mode:
-            username_rect = rects.get("username")
-            if username_rect:
-                self.username_input.rect = username_rect
-                self.username_input.draw(self.screen, focused=self.focus == "username",
-                                         blink_on=self.blink_on, accent_pixel=self.c("accent"))
-        password_rect = rects.get("password")
-        if password_rect:
-            self.password_input.rect = password_rect
-            if self.state == STATE_AUTH:
-                x, y, w, h = password_rect
-                draw.fill(self.screen, x, y, w, h, self.c("surface"))
-                draw.outline(self.screen, x, y, w, h, self.c("border"))
-                if font:
-                    draw.text_vcenter(self.screen, font, self.c("text_dim"), x + 12, y, h,
-                                      "Authenticating…")
-            elif self.state in (STATE_PROMPT, STATE_SELECT):
-                self.password_input.draw(self.screen,
-                                         focused=self.focus == "password",
-                                         blink_on=self.blink_on,
-                                         accent_pixel=self.c("accent"))
-        login_rect = rects.get("login")
-        if login_rect:
-            self.login_button.rect = login_rect
-            enabled = self.state == STATE_PROMPT or (
-                self.state == STATE_SELECT and self.manual_mode and self.username_input.text)
-            self.login_button.draw(self.screen, hovered=self.hover == "login" and enabled,
-                                   focused=self.focus == "login" and enabled, primary=True)
-
-    def draw_chips(self, rects, font):
-        chips = rects.get("chips", [])
-        if not chips:
-            return
-        current = self.session_index()
-        for session_index, chip_rect in chips:
-            if session_index >= len(self.sessions):
-                break
-            chip = Chip(self.sessions[session_index]["name"])
-            chip.rect = chip_rect
-            chip.draw(self.screen, selected=session_index == current,
-                      focused=self.focus == "sessions")
-
-    def draw_message(self, rects, font):
-        if not self.message or font is None:
-            return
-        text, kind = self.message
-        pixel = self.c(MESSAGE_COLORS.get(kind, "info"))
-        draw.text_centered(self.screen, font, pixel, self.screen.width // 2,
-                           rects.get("message_y", 100), text)
-
-    def draw_power(self, font):
-        for key, button in self.power_buttons.items():
-            button.draw(self.screen, hovered=self.hover == key,
-                        focused=self.focus == key, primary=False)
-
-    def draw_music(self):
-        if self.music is None:
-            return
-        self.music_button.label = "Music On" if self.music.enabled else "Music Off"
-        self.music_button.draw(self.screen, hovered=self.hover == "music")
-
-    def draw_banner(self, clock_font, regular):
-        if self.autologin_seconds is None:
-            return
-        if self.autologin_user:
-            text = "Automatic login as %s in %d…" % (self.autologin_user, self.autologin_seconds)
-        else:
-            text = "Automatic guest login in %d…" % self.autologin_seconds
-        y = self.rects.get("banner_y", int(self.screen.height * 0.44))
-        if clock_font:
-            draw.text_centered(self.screen, clock_font, self.c("text_bright"),
-                               self.screen.width // 2, y, text)
-        if regular:
-            draw.text_centered(self.screen, regular, self.c("text_dim"),
-                               self.screen.width // 2, y + (clock_font.height if clock_font else 24) + 14,
-                               "Press any key to cancel")
+            self.set_message(
+                "Failed to run %s: %s" % (command, exc), "error")
